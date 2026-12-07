@@ -37,6 +37,12 @@ const (
 var (
 	ErrSubscriptionOrderNotFound      = errors.New("subscription order not found")
 	ErrSubscriptionOrderStatusInvalid = errors.New("subscription order status invalid")
+
+	ErrSubscriptionNotFound      = errors.New("Subscription not found")
+	ErrSubscriptionExpired       = errors.New("Subscription is expired or has ended")
+	ErrSubscriptionCancelled     = errors.New("Subscription is cancelled")
+	ErrSubscriptionPlanDuration  = errors.New("Subscription plan cannot produce a new end time")
+	ErrSubscriptionQuotaOverflow = errors.New("Subscription total quota overflow")
 )
 
 const (
@@ -1140,6 +1146,122 @@ func AdminResetPlanSubscriptions(planId int, advanceResetTime bool) (*Subscripti
 		}
 		result, err = adminResetPlanSubscriptionsTx(tx, plan, now, advanceResetTime)
 		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// SubscriptionExtendResult reports one AdminExtendUserSubscription call.
+// Applied is false when expectedEndTime did not match and nothing was written.
+type SubscriptionExtendResult struct {
+	Applied       bool              `json:"applied"`
+	EndTimeBefore int64             `json:"end_time_before"`
+	EndTimeAfter  int64             `json:"end_time_after"`
+	QuotaAdded    int64             `json:"quota_added"`
+	Subscription  *UserSubscription `json:"subscription"`
+
+	PlanId    int    `json:"-"`
+	PlanTitle string `json:"-"`
+}
+
+// AdminExtendUserSubscription extends an active subscription by one plan
+// period counted from its current end time, so renewing before the deadline
+// keeps the remaining days. When expectedEndTime is set and differs from the
+// stored end time, nothing is written and Applied is false, so a retried
+// request that sends the value it read earlier cannot extend twice.
+//
+// A plan that resets its quota keeps its reset schedule and its totals. A plan
+// without resets adds one period of quota unless the subscription or the plan
+// is unlimited. AmountUsed is never changed. The user's group is not touched,
+// and the plan's per-user purchase limit is not applied because an extension
+// adds no subscription row.
+func AdminExtendUserSubscription(userSubscriptionId int, expectedEndTime *int64) (*SubscriptionExtendResult, error) {
+	if userSubscriptionId <= 0 {
+		return nil, errors.New("invalid userSubscriptionId")
+	}
+	now := GetDBTimestamp()
+	updatedAt := common.GetTimestamp()
+	result := &SubscriptionExtendResult{}
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var sub UserSubscription
+		if err := lockForUpdate(tx).Where("id = ?", userSubscriptionId).First(&sub).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrSubscriptionNotFound
+			}
+			return err
+		}
+		if sub.Status == "cancelled" {
+			return ErrSubscriptionCancelled
+		}
+		if sub.Status != "active" || sub.EndTime <= now {
+			return ErrSubscriptionExpired
+		}
+		result.Subscription = &sub
+		result.EndTimeBefore = sub.EndTime
+		result.EndTimeAfter = sub.EndTime
+		if expectedEndTime != nil && sub.EndTime != *expectedEndTime {
+			return nil
+		}
+		if sub.PlanId <= 0 {
+			return ErrSubscriptionPlanDuration
+		}
+		plan, err := getSubscriptionPlanByIdTx(tx, sub.PlanId)
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ErrSubscriptionPlanDuration
+		}
+		if err != nil {
+			return err
+		}
+		newEnd, err := calcPlanEndTime(time.Unix(sub.EndTime, 0), plan)
+		if err != nil {
+			return ErrSubscriptionPlanDuration
+		}
+		resetPeriod := NormalizeResetPeriod(plan.QuotaResetPeriod)
+		updates := map[string]any{
+			"end_time":   newEnd,
+			"updated_at": updatedAt,
+		}
+		var newTotal int64
+		if resetPeriod == SubscriptionResetNever && sub.AmountTotal > 0 && plan.TotalAmount > 0 {
+			if plan.TotalAmount > math.MaxInt64-sub.AmountTotal {
+				return ErrSubscriptionQuotaOverflow
+			}
+			newTotal = sub.AmountTotal + plan.TotalAmount
+			updates["amount_total"] = newTotal
+			result.QuotaAdded = plan.TotalAmount
+		}
+		var nextReset int64
+		if resetPeriod != SubscriptionResetNever && sub.NextResetTime == 0 {
+			// The old end time may have cut the schedule off before its next
+			// boundary; the extension brings that boundary back. A boundary at or
+			// before the old end time has some other cause and is left alone.
+			baseUnix := sub.LastResetTime
+			if baseUnix <= 0 {
+				baseUnix = sub.StartTime
+			}
+			if candidate := calcNextResetTime(time.Unix(baseUnix, 0), plan, newEnd); candidate > sub.EndTime {
+				nextReset = candidate
+				updates["next_reset_time"] = nextReset
+			}
+		}
+		if err := tx.Model(&sub).Updates(updates).Error; err != nil {
+			return err
+		}
+		sub.EndTime = newEnd
+		sub.UpdatedAt = updatedAt
+		if newTotal != 0 {
+			sub.AmountTotal = newTotal
+		}
+		if nextReset != 0 {
+			sub.NextResetTime = nextReset
+		}
+		result.Applied = true
+		result.EndTimeAfter = newEnd
+		result.PlanId = plan.Id
+		result.PlanTitle = plan.Title
+		return nil
 	})
 	if err != nil {
 		return nil, err

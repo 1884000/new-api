@@ -1,6 +1,7 @@
 package model
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -198,4 +199,344 @@ func TestAdminResetPlanSubscriptionsNoMatchSucceeds(t *testing.T) {
 	assert.Zero(t, result.ResetCount)
 	assert.Zero(t, result.UserCount)
 	assert.Empty(t, result.AffectedUserIds)
+}
+
+func TestAdminExtendUserSubscription(t *testing.T) {
+	truncateTables(t)
+	require.NoError(t, PurgeSubscriptionPlanCache())
+
+	now := GetDBTimestamp()
+	// Seed dates are computed from now, never hardcoded: the first Monday 00:00
+	// (local) at least 20 days out keeps every seeded date in the future no
+	// matter when the test runs.
+	day := time.Unix(now+20*86400, 0)
+	for day.Weekday() != time.Monday {
+		day = day.AddDate(0, 0, 1)
+	}
+	monday := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.Local)
+	shortEnd := monday.AddDate(0, 0, 2).Add(10 * time.Hour)                      // Wednesday 10:00
+	oldEnd := monday.AddDate(0, 0, 11).Add(10*time.Hour + 30*time.Minute).Unix() // next Thursday 10:30
+	newMonthEnd := time.Unix(oldEnd, 0).AddDate(0, 1, 0).Unix()                  // one calendar month later
+	staleMonday := monday.AddDate(0, 0, -21)                                     // the Monday three weeks before
+
+	planSeq := 0
+	seedPlan := func(t *testing.T, mutate func(*SubscriptionPlan)) *SubscriptionPlan {
+		t.Helper()
+		planSeq++
+		plan := &SubscriptionPlan{
+			Id:            97100 + planSeq,
+			Title:         "Extend",
+			PriceAmount:   10,
+			DurationUnit:  SubscriptionDurationMonth,
+			DurationValue: 1,
+		}
+		if mutate != nil {
+			mutate(plan)
+		}
+		seedSubscriptionResetPlan(t, plan)
+		return plan
+	}
+	subSeq := 0
+	seedSub := func(t *testing.T, planId int, mutate func(*UserSubscription)) *UserSubscription {
+		t.Helper()
+		subSeq++
+		sub := &UserSubscription{
+			Id:        97200 + subSeq,
+			UserId:    701,
+			PlanId:    planId,
+			StartTime: now - 86400,
+			EndTime:   oldEnd,
+			Status:    "active",
+		}
+		if mutate != nil {
+			mutate(sub)
+		}
+		seedSubscriptionResetSub(t, sub)
+		return sub
+	}
+	seedTotalQuotaPair := func(t *testing.T) *UserSubscription {
+		t.Helper()
+		plan := seedPlan(t, func(p *SubscriptionPlan) { p.TotalAmount = 1000 })
+		return seedSub(t, plan.Id, func(s *UserSubscription) { s.AmountTotal = 3000; s.AmountUsed = 1200 })
+	}
+
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T)
+	}{
+		{
+			name: "total quota plan adds one period of quota",
+			run: func(t *testing.T) {
+				sub := seedTotalQuotaPair(t)
+				result, err := AdminExtendUserSubscription(sub.Id, nil)
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				assert.True(t, result.Applied)
+				assert.Equal(t, newMonthEnd, result.EndTimeAfter)
+				stored := getSubscriptionResetSub(t, sub.Id)
+				assert.EqualValues(t, 4000, stored.AmountTotal)
+				assert.EqualValues(t, 1200, stored.AmountUsed)
+				assert.Zero(t, stored.NextResetTime)
+				assert.Equal(t, "active", stored.Status)
+				assert.EqualValues(t, 1000, result.QuotaAdded)
+				require.NotNil(t, result.Subscription)
+				assert.Equal(t, newMonthEnd, result.Subscription.EndTime)
+			},
+		},
+		{
+			name: "unlimited plan does not add quota",
+			run: func(t *testing.T) {
+				plan := seedPlan(t, nil)
+				sub := seedSub(t, plan.Id, func(s *UserSubscription) { s.AmountUsed = 500 })
+				result, err := AdminExtendUserSubscription(sub.Id, nil)
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				assert.True(t, result.Applied)
+				assert.Greater(t, result.EndTimeAfter, result.EndTimeBefore)
+				stored := getSubscriptionResetSub(t, sub.Id)
+				assert.Zero(t, stored.AmountTotal)
+				assert.Zero(t, result.QuotaAdded)
+			},
+		},
+		{
+			name: "unlimited subscription stays unlimited when the plan later sets a total",
+			run: func(t *testing.T) {
+				plan := seedPlan(t, func(p *SubscriptionPlan) { p.TotalAmount = 1000 })
+				sub := seedSub(t, plan.Id, nil)
+				result, err := AdminExtendUserSubscription(sub.Id, nil)
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				assert.True(t, result.Applied)
+				stored := getSubscriptionResetSub(t, sub.Id)
+				assert.Zero(t, stored.AmountTotal)
+				assert.Zero(t, result.QuotaAdded)
+			},
+		},
+		{
+			name: "weekly reset plan keeps its reset schedule",
+			run: func(t *testing.T) {
+				plan := seedPlan(t, func(p *SubscriptionPlan) { p.TotalAmount = 1000000000; p.QuotaResetPeriod = SubscriptionResetWeekly })
+				sub := seedSub(t, plan.Id, func(s *UserSubscription) {
+					s.AmountTotal = 1000000000
+					s.AmountUsed = 400000000
+					s.LastResetTime = monday.Unix()
+					s.NextResetTime = monday.AddDate(0, 0, 7).Unix()
+				})
+				result, err := AdminExtendUserSubscription(sub.Id, nil)
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				assert.True(t, result.Applied)
+				assert.Equal(t, newMonthEnd, result.EndTimeAfter)
+				stored := getSubscriptionResetSub(t, sub.Id)
+				assert.EqualValues(t, 1000000000, stored.AmountTotal)
+				assert.EqualValues(t, 400000000, stored.AmountUsed)
+				assert.Equal(t, monday.AddDate(0, 0, 7).Unix(), stored.NextResetTime)
+				assert.Zero(t, result.QuotaAdded)
+			},
+		},
+		{
+			name: "weekly reset plan recovers the boundary cut by the old end time",
+			run: func(t *testing.T) {
+				plan := seedPlan(t, func(p *SubscriptionPlan) { p.TotalAmount = 1000000000; p.QuotaResetPeriod = SubscriptionResetWeekly })
+				sub := seedSub(t, plan.Id, func(s *UserSubscription) {
+					s.EndTime = shortEnd.Unix()
+					s.AmountUsed = 400000000
+					s.LastResetTime = monday.Unix()
+					s.NextResetTime = 0
+				})
+				result, err := AdminExtendUserSubscription(sub.Id, nil)
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				assert.True(t, result.Applied)
+				stored := getSubscriptionResetSub(t, sub.Id)
+				assert.Equal(t, monday.AddDate(0, 0, 7).Unix(), stored.NextResetTime)
+				assert.Equal(t, monday.Unix(), stored.LastResetTime)
+				assert.EqualValues(t, 400000000, stored.AmountUsed)
+				require.NoError(t, maybeResetUserSubscriptionWithPlanTx(DB, &stored, plan, monday.AddDate(0, 0, 7).Add(time.Second).Unix()))
+				assert.Zero(t, stored.AmountUsed)
+				assert.Equal(t, monday.AddDate(0, 0, 7).Unix(), stored.LastResetTime)
+				assert.Equal(t, monday.AddDate(0, 0, 14).Unix(), stored.NextResetTime)
+			},
+		},
+		{
+			name: "weekly reset plan leaves a zero next reset time from another cause",
+			run: func(t *testing.T) {
+				plan := seedPlan(t, func(p *SubscriptionPlan) { p.TotalAmount = 1000000000; p.QuotaResetPeriod = SubscriptionResetWeekly })
+				sub := seedSub(t, plan.Id, func(s *UserSubscription) {
+					s.AmountUsed = 400000000
+					s.LastResetTime = staleMonday.Unix()
+					s.NextResetTime = 0
+				})
+				result, err := AdminExtendUserSubscription(sub.Id, nil)
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				assert.True(t, result.Applied)
+				assert.Equal(t, newMonthEnd, result.EndTimeAfter)
+				stored := getSubscriptionResetSub(t, sub.Id)
+				assert.Zero(t, stored.NextResetTime)
+				assert.Equal(t, staleMonday.Unix(), stored.LastResetTime)
+				assert.EqualValues(t, 400000000, stored.AmountUsed)
+			},
+		},
+		{
+			name: "custom duration extends by fixed seconds",
+			run: func(t *testing.T) {
+				plan := seedPlan(t, func(p *SubscriptionPlan) {
+					p.DurationUnit = SubscriptionDurationCustom
+					p.CustomSeconds = 3600
+					p.TotalAmount = 100
+				})
+				sub := seedSub(t, plan.Id, nil)
+				result, err := AdminExtendUserSubscription(sub.Id, nil)
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				assert.True(t, result.Applied)
+				assert.EqualValues(t, 3600, result.EndTimeAfter-result.EndTimeBefore)
+			},
+		},
+		{
+			name: "matching expected end time extends",
+			run: func(t *testing.T) {
+				sub := seedTotalQuotaPair(t)
+				result, err := AdminExtendUserSubscription(sub.Id, &oldEnd)
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				assert.True(t, result.Applied)
+			},
+		},
+		{
+			name: "mismatched expected end time writes nothing",
+			run: func(t *testing.T) {
+				sub := seedTotalQuotaPair(t)
+				before := getSubscriptionResetSub(t, sub.Id)
+				expected := oldEnd + 1
+				result, err := AdminExtendUserSubscription(sub.Id, &expected)
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				assert.False(t, result.Applied)
+				assert.Equal(t, oldEnd, result.EndTimeBefore)
+				assert.Equal(t, oldEnd, result.EndTimeAfter)
+				assert.Zero(t, result.QuotaAdded)
+				require.NotNil(t, result.Subscription)
+				assert.Equal(t, oldEnd, result.Subscription.EndTime)
+				assert.Equal(t, before, getSubscriptionResetSub(t, sub.Id))
+			},
+		},
+		{
+			name: "same expected end time extends only once",
+			run: func(t *testing.T) {
+				sub := seedTotalQuotaPair(t)
+				first, err := AdminExtendUserSubscription(sub.Id, &oldEnd)
+				require.NoError(t, err)
+				require.NotNil(t, first)
+				assert.True(t, first.Applied)
+				second, err := AdminExtendUserSubscription(sub.Id, &oldEnd)
+				require.NoError(t, err)
+				require.NotNil(t, second)
+				assert.False(t, second.Applied)
+				stored := getSubscriptionResetSub(t, sub.Id)
+				assert.Equal(t, newMonthEnd, stored.EndTime)
+				assert.EqualValues(t, 4000, stored.AmountTotal)
+				assert.Equal(t, first.EndTimeAfter, second.EndTimeBefore)
+				assert.Equal(t, first.EndTimeAfter, second.EndTimeAfter)
+			},
+		},
+		{
+			name: "past end time with active status is rejected",
+			run: func(t *testing.T) {
+				plan := seedPlan(t, nil)
+				sub := seedSub(t, plan.Id, func(s *UserSubscription) { s.EndTime = now - 1 })
+				before := getSubscriptionResetSub(t, sub.Id)
+				result, err := AdminExtendUserSubscription(sub.Id, nil)
+				require.ErrorIs(t, err, ErrSubscriptionExpired)
+				assert.Nil(t, result)
+				assert.Equal(t, before, getSubscriptionResetSub(t, sub.Id))
+			},
+		},
+		{
+			name: "expired status is rejected",
+			run: func(t *testing.T) {
+				plan := seedPlan(t, nil)
+				sub := seedSub(t, plan.Id, func(s *UserSubscription) { s.Status = "expired" })
+				before := getSubscriptionResetSub(t, sub.Id)
+				result, err := AdminExtendUserSubscription(sub.Id, nil)
+				require.ErrorIs(t, err, ErrSubscriptionExpired)
+				assert.Nil(t, result)
+				assert.Equal(t, before, getSubscriptionResetSub(t, sub.Id))
+			},
+		},
+		{
+			name: "cancelled status is rejected",
+			run: func(t *testing.T) {
+				plan := seedPlan(t, nil)
+				sub := seedSub(t, plan.Id, func(s *UserSubscription) { s.Status = "cancelled" })
+				before := getSubscriptionResetSub(t, sub.Id)
+				result, err := AdminExtendUserSubscription(sub.Id, nil)
+				require.ErrorIs(t, err, ErrSubscriptionCancelled)
+				assert.Nil(t, result)
+				assert.Equal(t, before, getSubscriptionResetSub(t, sub.Id))
+			},
+		},
+		{
+			name: "missing subscription is rejected",
+			run: func(t *testing.T) {
+				result, err := AdminExtendUserSubscription(99999999, nil)
+				require.ErrorIs(t, err, ErrSubscriptionNotFound)
+				assert.Nil(t, result)
+			},
+		},
+		{
+			name: "missing plan is rejected",
+			run: func(t *testing.T) {
+				plan := seedPlan(t, func(p *SubscriptionPlan) { p.TotalAmount = 1000 })
+				sub := seedSub(t, plan.Id, func(s *UserSubscription) { s.AmountTotal = 3000; s.AmountUsed = 1200 })
+				require.NoError(t, DB.Where("id = ?", plan.Id).Delete(&SubscriptionPlan{}).Error)
+				require.NoError(t, PurgeSubscriptionPlanCache())
+				before := getSubscriptionResetSub(t, sub.Id)
+				result, err := AdminExtendUserSubscription(sub.Id, nil)
+				require.ErrorIs(t, err, ErrSubscriptionPlanDuration)
+				assert.Nil(t, result)
+				assert.Equal(t, before, getSubscriptionResetSub(t, sub.Id))
+			},
+		},
+		{
+			name: "plan without a valid duration is rejected",
+			run: func(t *testing.T) {
+				plan := seedPlan(t, func(p *SubscriptionPlan) {
+					p.DurationUnit = SubscriptionDurationCustom
+					p.CustomSeconds = 0
+				})
+				sub := seedSub(t, plan.Id, nil)
+				before := getSubscriptionResetSub(t, sub.Id)
+				result, err := AdminExtendUserSubscription(sub.Id, nil)
+				require.ErrorIs(t, err, ErrSubscriptionPlanDuration)
+				assert.Nil(t, result)
+				assert.Equal(t, before, getSubscriptionResetSub(t, sub.Id))
+			},
+		},
+		{
+			name: "quota overflow is rejected",
+			run: func(t *testing.T) {
+				plan := seedPlan(t, func(p *SubscriptionPlan) { p.TotalAmount = 10 })
+				sub := seedSub(t, plan.Id, func(s *UserSubscription) { s.AmountTotal = math.MaxInt64 - 5 })
+				before := getSubscriptionResetSub(t, sub.Id)
+				result, err := AdminExtendUserSubscription(sub.Id, nil)
+				require.ErrorIs(t, err, ErrSubscriptionQuotaOverflow)
+				assert.Nil(t, result)
+				after := getSubscriptionResetSub(t, sub.Id)
+				assert.Equal(t, before, after)
+				assert.EqualValues(t, math.MaxInt64-5, after.AmountTotal)
+			},
+		},
+		{
+			name: "invalid id is rejected",
+			run: func(t *testing.T) {
+				result, err := AdminExtendUserSubscription(0, nil)
+				require.Error(t, err)
+				assert.Nil(t, result)
+			},
+		},
+	} {
+		t.Run(tc.name, tc.run)
+	}
 }

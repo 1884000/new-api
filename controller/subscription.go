@@ -1,6 +1,9 @@
 package controller
 
 import (
+	"errors"
+	"io"
+	"net/http"
 	"strconv"
 	"strings"
 
@@ -542,4 +545,71 @@ func AdminDeleteUserSubscription(c *gin.Context) {
 		return
 	}
 	subscriptionChangeSuccess(c, msg)
+}
+
+// AdminExtendUserSubscriptionRequest renews a subscription by one plan period.
+// expected_end_time, when sent, must equal the stored end time.
+type AdminExtendUserSubscriptionRequest struct {
+	ExpectedEndTime *int64 `json:"expected_end_time"`
+}
+
+// AdminExtendUserSubscription extends an active subscription by one plan
+// period counted from its current end time.
+func AdminExtendUserSubscription(c *gin.Context) {
+	if !requirePaymentCompliance(c) {
+		return
+	}
+
+	subId, err := strconv.Atoi(c.Param("id"))
+	if err != nil || subId <= 0 {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid subscription ID"), gin.H{"code": "INVALID_REQUEST"})
+		return
+	}
+	var req AdminExtendUserSubscriptionRequest
+	// An empty body extends unconditionally.
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil && !errors.Is(err, io.EOF) {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"), gin.H{"code": "INVALID_REQUEST"})
+		return
+	}
+	if req.ExpectedEndTime != nil && *req.ExpectedEndTime <= 0 {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"), gin.H{"code": "INVALID_REQUEST"})
+		return
+	}
+
+	result, err := model.AdminExtendUserSubscription(subId, req.ExpectedEndTime)
+	switch {
+	case errors.Is(err, model.ErrSubscriptionNotFound):
+		common.ApiErrorStatus(c, http.StatusNotFound, err, gin.H{"code": "SUBSCRIPTION_NOT_FOUND"})
+		return
+	case errors.Is(err, model.ErrSubscriptionExpired):
+		common.ApiErrorStatus(c, http.StatusConflict, err, gin.H{"code": "SUBSCRIPTION_EXPIRED"})
+		return
+	case errors.Is(err, model.ErrSubscriptionCancelled):
+		common.ApiErrorStatus(c, http.StatusConflict, err, gin.H{"code": "SUBSCRIPTION_CANCELLED"})
+		return
+	case errors.Is(err, model.ErrSubscriptionPlanDuration):
+		common.ApiErrorStatus(c, http.StatusUnprocessableEntity, err, gin.H{"code": "PLAN_DURATION_INVALID"})
+		return
+	case err != nil:
+		common.SysError(common.LogText("failed to extend subscription %d: %v", subId, err))
+		common.ApiErrorStatus(c, http.StatusInternalServerError, errors.New("Failed to extend the subscription"), gin.H{"code": "INTERNAL_ERROR"})
+		return
+	}
+
+	if result.Applied {
+		const action = "subscription.user_subscription_extend"
+		params := map[string]any{
+			"target_user_id":  result.Subscription.UserId,
+			"subscription_id": result.Subscription.Id,
+			"plan_id":         result.PlanId,
+			"plan_title":      result.PlanTitle,
+			"end_time_before": result.EndTimeBefore,
+			"end_time_after":  result.EndTimeAfter,
+			"quota_added":     result.QuotaAdded,
+		}
+		operation := model.AuditOperation{Action: action, Params: params}
+		model.RecordLogWithAdminInfo(result.Subscription.UserId, model.LogTypeManage, auditContentEN(action, params), auditOperatorInfo(c), &operation, c)
+		recordManageAuditFor(c, result.Subscription.UserId, action, params)
+	}
+	common.ApiSuccess(c, result)
 }
