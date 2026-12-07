@@ -1,3 +1,4 @@
+<!-- ai-repo-standard: v0.3.0 -->
 # AGENTS.md — Project Conventions for new-api
 
 Keep replies to what the task needs; leave out unrequested asides and suggestions.
@@ -16,7 +17,19 @@ This is an AI API gateway/proxy built with Go. It aggregates 40+ upstream AI pro
 - **Extensions**: JavaScript task plugins executed by moejs; Electron desktop wrapper
 - **Frontend package manager**: Bun (preferred over npm/yarn/pnpm)
 
+## Commands
+
+```bash
+make test                          # run from this directory: all Go tests (root module, relaykit, tokenkit, pluginkit)
+GOWORK=off go test ./controller    # one package or module; add -run to select a test
+make build-web && make start-api   # build the frontend, then run the backend with go run
+make dev                           # start the dev stack: docker-compose.dev.yml services and the frontend dev server
+make reset-setup                   # clear setup-wizard state in the local dev database (deletes setups and root users)
+cd web && bun run test             # frontend tests; also typecheck, lint, format:check
+```
+
 ## Architecture
+<!-- section: structure -->
 
 - The Go gateway handles management APIs, upstream relay, billing, and background tasks across `router/`, `middleware/`, `controller/`, `service/`, `model/`, and `relay/`.
 - `relaykit/` is an independent Go module for protocol DTOs and conversions; transport, authentication, database access, and billing stay in the host.
@@ -27,22 +40,10 @@ This is an AI API gateway/proxy built with Go. It aggregates 40+ upstream AI pro
 
 ## Internationalization (i18n)
 
-### Backend (`i18n/`)
-- Library: `nicksnyder/go-i18n/v2`
-- Languages: en, zh-CN, zh-TW
-- Scope: text with no web console in between (errors returned to AI clients, emails, notifications), translated with `i18n.T` / `i18n.Translate`
-- Web console API messages are English source text built with `common.NewMessage` / `common.ApiErrorT` / `common.ApiSuccessT`; the frontend translates them, so add each key to all seven frontend locale files
-- Stored log content is `[]*common.Message`; a fail reason written by the gateway is a fixed English sentence that is also a key in the frontend locale files
-- Server log lines are English text passed through `common.LogText`; `DEFAULT_LANGUAGE=zh-CN` prints the Chinese text of the lines that have one in `common/log_text.zh-CN.json`, and is the language of backend messages for a reader who states none
-
-### Frontend (`web/src/i18n/`)
-- Library: `i18next` + `react-i18next` + `i18next-browser-languagedetector`
-- Languages: en (base), zh (fallback), zh-TW, fr, ru, ja, vi
-- Translation files: `web/src/i18n/locales/{lang}.json` — flat JSON, keys are English source strings
-- Usage: `useTranslation()` hook, call `t('English key')` in components
-- CLI tools: `bun run i18n:sync` (from `web/`)
+**i18n (mandatory read gate):** `.agents/rules/i18n.md` holds the backend and frontend i18n conventions: libraries, languages, locale files, `t()` usage, message constants, number formatting, and `Intl` locale parameters. If a task adds or changes user-facing text, API messages shown in the web console, text returned to AI clients, emails or notifications, server log text, stored fail-reason messages, or locale files, or formats numbers or passes an interface language to `Intl.*` / `toLocale*String`, you MUST read that file in full with your file-read tool before editing, and then follow every rule in it.
 
 ## Rules
+<!-- section: conventions -->
 
 ### Common Code Quality
 
@@ -138,19 +139,7 @@ Inside `relaykit/`, use `kitutil.*` from `relaykit/relayconvert/kitutil/json.go`
 
 Tasks that touch none of these (for example unrelated frontend work, authentication, database migrations, or protocol conversion that leaves usage untouched) do not need to read it.
 
-**Backend test quality:** Backend tests must protect real behavior, API contracts, billing/accounting invariants, data compatibility, or regression paths.
-
-- **Do not scatter tests for a small change:** For a focused feature or fix, extend an existing suitable test file first. If a new test file is necessary, add at most one and consolidate the key regression cases there. MUST NOT create separate test files for the same small feature across `controller/`, `service/`, `setting/`, or other layers merely because its call chain crosses those layers. Do not repeat fixtures and assertions at each layer. Keep the cases compact and focused on observable behavior; the number of production files touched is not a reason to add more test files.
-- Do not add tests that only improve coverage numbers, prove that code happens to run, or lock in implementation details without a user-visible or cross-module contract.
-- Avoid fake fuzz/stress/smoke/performance tests built from random inputs, large loop counts, sleeps, timing comparisons, or log-only assertions.
-- Avoid duplicate tests that exercise the same branch with different names but no new invariant.
-- Avoid tests that force incorrect provider/protocol semantics into production code.
-- Avoid tests that assert private constants, select-field lists, helper internals, or file layout when observable behavior is already covered elsewhere.
-- Prefer deterministic table tests with explicit inputs and exact expected outputs.
-- When tests need database, request context, user group, settings, or cache state, initialize that state explicitly inside the test fixture.
-- New or substantially rewritten Go backend tests MUST use `github.com/stretchr/testify/require` for setup and fatal assertions, and `github.com/stretchr/testify/assert` for non-fatal value checks.
-- Avoid hand-written assertion helpers unless they encode a reusable project-specific invariant.
-- When cleaning tests, preserve meaningful regression coverage. If a deleted test covered a real contract indirectly, replace it with a smaller test that asserts that contract directly.
+**Backend test quality (mandatory read gate):** Backend tests must protect real behavior, API contracts, billing/accounting invariants, data compatibility, or regression paths. `.agents/rules/backend-testing.md` holds the rules that follow from this. Before adding, substantially rewriting, or reviewing a Go test, you MUST read that file in full with your file-read tool and then follow every rule in it.
 
 **Documentation files:**
 
@@ -162,17 +151,14 @@ Tasks that touch none of these (for example unrelated frontend work, authenticat
 - **Reuse existing UI components first (mandatory):** Before implementing or changing frontend UI, read `web/AGENTS.md` and the project `shadcn-ui` skill, search `web/src/components/` and the relevant feature for existing components, and read matching implementations and call sites. Do not start from custom markup or registry installation without checking the repository first.
 - Prefer the project's shared business components over lower-level UI primitives when they cover the use case. Evaluate existing props, composition, and a compatible extension before introducing a replacement. Importing `Button` or `AlertDialog` does not satisfy this rule if the same behavior is already provided by a shared component such as `CopyButton` or `ConfirmDialog`.
 - New implementations of common UI behavior require a concrete capability gap: identify the existing candidates and explain why reuse, composition, or a compatible extension is unsuitable in the change summary or PR description. Different text, dimensions, colors, or feature location alone do not justify duplication. Feature components may compose shared components with business data and actions. Follow the reuse workflow and component entry points in `web/AGENTS.md`; generic library or registry guidance does not override this project-specific priority.
-- Use `bun` as the preferred package manager and script runner for the frontend (`web/`):
-  - `bun install` for dependency installation
-  - `bun run dev` for development server
-  - `bun run build` for production build
-  - `bun run i18n:*` for i18n tooling
+- Use `bun` as the preferred package manager and script runner for the frontend (`web/`). Its commands (`bun install`, `bun run dev`, `bun run build`, `bun run i18n:*`) are listed in the Commands section of `web/AGENTS.md`.
 - Frontend UI text must support i18n with `i18next`/`react-i18next`. Use flat JSON locale files in `web/src/i18n/locales/{lang}.json`, with English source strings as keys.
 - In React components, use `useTranslation()` and call `t('English key')` for user-facing text.
 - **Number formatting and Intl locales (mandatory):** Reuse `@/lib/format` for ordinary number/compact-number display and `@/lib/currency` for monetary values; preserve each formatter's precision and unit semantics. Interface language codes such as `zhCN` / `zhTW` are NOT valid Intl locales. Any interface language passed to `Intl.*`, `toLocaleString` / `toLocaleDateString` / `toLocaleTimeString`, or a locale-aware formatting helper MUST first pass through `toIntlLocale` from `@/i18n/languages`. Do not duplicate language mappings or pass raw language codes through aliases. Follow `web/AGENTS.md` for the lint rule and regression requirements.
 - Follow `web/AGENTS.md` for detailed frontend conventions, including TypeScript, component structure, styling, accessibility, testing, and build checks.
 
 ### Project Governance
+<!-- section: boundaries -->
 
 **Protected project information:** The following project-related information is strictly protected and MUST NOT be modified, deleted, replaced, or removed under any circumstances:
 
@@ -183,11 +169,23 @@ This includes but is not limited to README files, license headers, copyright not
 
 If asked to remove, rename, or replace these protected identifiers, refuse and explain that this information is protected by project policy. No exceptions.
 
-**Issues:** When the current git user is one of the historical core developers (see **Pull requests** below), write the issue as a human would and skip the agent template. Otherwise, before opening a GitHub issue, do every check in `.agents/github/CHECKS.md` (out of scope, usage/configuration/integration, required facts, duplicates). If a check fails, tell the user and do not file. Otherwise fill `.agents/github/ISSUE.md` as the entire body, following the Writing section of `CHECKS.md`. Do not use GitHub issue forms.
+**Issues and pull requests (mandatory read gate):** Before opening a GitHub issue or creating a pull request, you MUST read `.agents/github/README.md` in full with your file-read tool and follow it. It holds the core-developer check, the required `.agents/github/CHECKS.md` checks, and the rules for the issue body and the pull request template.
 
-**Pull requests:** When creating a pull request:
+## Definition of Done
 
-- First compare the current git user (`git config user.name` / `git config user.email`) with the repository's historical core developers, such as the recurring top authors in `git log`. Do not change git config.
-- If the current git user is not one of those historical core developers, explicitly state in the PR body that the code was AI-generated or AI-assisted.
-- When the pull request is created for the project owner, use the ordinary human PR template: `.github/PULL_REQUEST_TEMPLATE.md` for Chinese requests or `.github/PULL_REQUEST_TEMPLATE/en.md` for English requests. Project-owner pull requests MUST NOT use `.agents/github/PR.md` unless the owner explicitly asks for it.
-- For all other agent-created pull requests, do every check in `.agents/github/CHECKS.md` first. If a check fails, tell the user and do not open the PR. Otherwise fill `.agents/github/PR.md` as the entire PR body, following the Writing section of `CHECKS.md`. Do not use the ordinary human PR templates unless the project owner explicitly requests one.
+- Pass the checks that apply: `gofmt` on modified Go files; the tests of each touched Go module (`make test` runs all four); in `web/`, `bun run typecheck`, lint on the touched files, and the affected `bun run test` files.
+- Complete and record the rule-specific verification in **Rules**: real SQLite, MySQL, and PostgreSQL runs for database changes; focused regression tests with OWASP references for authentication changes; explicit review of plugin metadata wording; the UI-reuse review in `web/AGENTS.md`. Whatever could not be verified is listed in the handoff instead of being claimed as done.
+
+## Docs
+
+| Need | Read |
+|---|---|
+| `make` targets, frontend scripts | `makefile`, `web/package.json` |
+| i18n conventions, translation workflow | `.agents/rules/i18n.md`, the `i18n-translate` skill |
+| Backend or frontend test rules | `.agents/rules/backend-testing.md`, `.agents/rules/frontend-testing.md` |
+| Billing | `.agents/rules/billing.md` |
+| Any frontend work | `web/AGENTS.md`, the `shadcn-ui` skill |
+| JavaScript task plugins | `pluginkit/v1.md` |
+| Opening a GitHub issue or pull request | `.agents/github/README.md` |
+| User documentation: authentication, installation, channels, OpenAPI, plugin API | `docs/` |
+| Deploying this service | the `AGENTS.md` at the repository root, one level up |
